@@ -21,6 +21,8 @@ class ProjectHelper
 
 		if (FileSystem.exists(path))
 		{
+			NativeSourcesHelper.checkLibrary(path);
+
 			var targetPath = Path.combine(targetDirectory, namePrefix + ndll.name);
 
 			if (targetSuffix != null)
@@ -55,6 +57,30 @@ class ProjectHelper
 		else
 		{
 			Log.error("Source path \"" + path + "\" does not exist");
+		}
+	}
+
+	/**
+		The running command without `-watch`, as the program and then each of its
+		arguments, for `-watch` to run again. Unlike `getCurrentCommand`, an
+		argument with spaces in it, such as the project's path, stays one argument.
+	**/
+	public static function getCurrentCommandArgs(args:Array<String> = null):Array<String>
+	{
+		args = (args != null ? args : Sys.args()).copy();
+		args.remove("-watch");
+
+		if (Haxelib.pathOverrides.exists("lime-tools"))
+		{
+			var tools = Haxelib.pathOverrides.get("lime-tools");
+
+			return ["neko", tools + "/tools.n"].concat(args);
+		}
+		else
+		{
+			args.pop();
+
+			return ["lime"].concat(args);
 		}
 	}
 
@@ -142,28 +168,28 @@ class ProjectHelper
 				index = substring.indexOf("<=");
 				value = ProjectHelper.replaceVariable(project, substring.substr(0, index));
 
-				return Std.string(value <= substring.substr(index + 2));
+				return Std.string(compareValues(value, substring.substr(index + 2)) <= 0);
 			}
 			else if (substring.indexOf("<") > -1)
 			{
 				index = substring.indexOf("<");
 				value = ProjectHelper.replaceVariable(project, substring.substr(0, index));
 
-				return Std.string(value < substring.substr(index + 1));
+				return Std.string(compareValues(value, substring.substr(index + 1)) < 0);
 			}
 			else if (substring.indexOf(">=") > -1)
 			{
 				index = substring.indexOf(">=");
 				value = ProjectHelper.replaceVariable(project, substring.substr(0, index));
 
-				return Std.string(value >= substring.substr(index + 2));
+				return Std.string(compareValues(value, substring.substr(index + 2)) >= 0);
 			}
 			else if (substring.indexOf(">") > -1)
 			{
 				index = substring.indexOf(">");
 				value = ProjectHelper.replaceVariable(project, substring.substr(0, index));
 
-				return Std.string(value > substring.substr(index + 1));
+				return Std.string(compareValues(value, substring.substr(index + 1)) > 0);
 			}
 			else if (substring.indexOf(".") > -1)
 			{
@@ -184,6 +210,69 @@ class ProjectHelper
 		}
 
 		return string;
+	}
+
+	/**
+		Keeps each window's scale as it was created, with `lime_disable_window_scale_change`,
+		for a project that uses OpenFL 9.5.2 or earlier. Those versions read the scale once,
+		so a window that followed a change of the display's scale would be drawn at the old
+		one. A project can define `lime_window_scale_change` to follow it anyway.
+	**/
+	public static function keepWindowScaleForOlderOpenFL(project:HXProject):Void
+	{
+		if (project.haxedefs.exists("lime_disable_window_scale_change") || project.haxedefs.exists("lime_window_scale_change"))
+		{
+			return;
+		}
+
+		for (haxelib in project.haxelibs)
+		{
+			if (haxelib.name == "openfl")
+			{
+				var version:Version = Haxelib.getVersion(haxelib);
+
+				if (version != null && version < ("9.5.3" : Version))
+				{
+					project.haxedefs.set("lime_disable_window_scale_change", "1");
+				}
+
+				return;
+			}
+		}
+	}
+
+	/**
+		Compares two values of a condition: numbers as numbers, dotted versions such as
+		10.0.0 part by part, and anything else as text. A number with at most one dot,
+		such as `haxe_ver`'s 4.307, is a decimal number, so 4.005 comes before 4.1.
+	**/
+	public static function compareValues(a:String, b:String):Int
+	{
+		var number = ~/^[0-9]+(\.[0-9]+)*$/;
+
+		if (!number.match(a) || !number.match(b))
+		{
+			return (a < b) ? -1 : (a > b ? 1 : 0);
+		}
+
+		var aParts = a.split(".");
+		var bParts = b.split(".");
+
+		if (aParts.length <= 2 && bParts.length <= 2)
+		{
+			var aValue = Std.parseFloat(a);
+			var bValue = Std.parseFloat(b);
+			return (aValue < bValue) ? -1 : (aValue > bValue ? 1 : 0);
+		}
+
+		for (i in 0...Std.int(Math.max(aParts.length, bParts.length)))
+		{
+			var aPart = (i < aParts.length) ? Std.parseFloat(aParts[i]) : 0;
+			var bPart = (i < bParts.length) ? Std.parseFloat(bParts[i]) : 0;
+			if (aPart != bPart) return (aPart < bPart) ? -1 : 1;
+		}
+
+		return 0;
 	}
 
 	public static function substitutePath(project:HXProject, path:String):String

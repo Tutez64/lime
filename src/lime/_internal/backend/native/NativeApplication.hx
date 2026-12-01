@@ -23,6 +23,8 @@ import lime.system.Orientation;
 import lime.system.Sensor;
 import lime.system.SensorType;
 import lime.system.System;
+import lime.ui.DragData;
+import lime.ui.DropAction;
 import lime.ui.Gamepad;
 import lime.ui.Joystick;
 import lime.ui.JoystickHatPosition;
@@ -37,6 +39,18 @@ import lime.ui.Window;
 @:fileXml('tags="haxe,release"')
 @:noDebug
 #end
+#if android
+// 64-bit devices with 16 KB pages need the application's LOAD segments aligned to 16 KB.
+// NDK r28 and later do that by default, and hxcpp 4.3.2 doesn't ask older ones to. The NDK
+// is found before the toolchain is read, as in project/Build.xml, to know its version here.
+@:buildXml('
+<setup name="androidNdk" />
+<linker id="dll" unless="NDKV28+">
+	<flag value="-Wl,-z,max-page-size=16384" if="HXCPP_ARM64 || HXCPP_X86_64" />
+	<flag value="-Wl,-z,common-page-size=16384" if="HXCPP_ARM64 || HXCPP_X86_64" />
+</linker>
+')
+#end
 @:access(haxe.Timer)
 @:access(lime._internal.backend.native.NativeCFFI)
 @:access(lime._internal.backend.native.NativeOpenGLRenderContext)
@@ -48,6 +62,7 @@ import lime.ui.Window;
 @:access(lime.system.Clipboard)
 @:access(lime.system.Sensor)
 @:access(lime.system.System)
+@:access(lime.ui.DragData)
 @:access(lime.ui.Gamepad)
 @:access(lime.ui.Joystick)
 @:access(lime.ui.MenuItem)
@@ -57,6 +72,7 @@ class NativeApplication
 	private var applicationEventInfo = new ApplicationEventInfo(UPDATE);
 	private var clipboardEventInfo = new ClipboardEventInfo();
 	private var currentTouches = new Map<Int, Touch>();
+	private var dragEventInfo = new DragEventInfo();
 	private var dropEventInfo = new DropEventInfo();
 	private var gamepadEventInfo = new GamepadEventInfo();
 	private var joystickEventInfo = new JoystickEventInfo();
@@ -79,12 +95,27 @@ class NativeApplication
 	@:noCompletion private static var __updateWebSockets:Void->Void = null;
 
 	/**
+		Whether any WebSocket or server is open. They are polled, so with an idle
+		frame rate the loop comes back for them a frame period on while one is.
+	**/
+	@:noCompletion private static var __webSocketsActive:Void->Bool = null;
+
+	/**
 		Delivers what every WebView reported, once a frame. Set by NativeWebView
 		once there is one, so an application without any compiles none of it.
 	**/
 	@:noCompletion private static var __updateWebViews:Void->Void = null;
 	// Called in the time left before a frame is due
 	@:noCompletion private var __idleCallback:Void->Void;
+	// Set by an idle callback that has more to do, to be called again before the frame
+	@:noCompletion private var __idleAgain:Bool = false;
+	// Whether frames come at an idle rate while none is asked for
+	@:noCompletion private var __idleFrameRate:Bool = false;
+	#if (haxe_ver >= 4.2)
+	#if target.threaded
+	@:noCompletion private static var __eventWatcher:sys.thread.Thread = null;
+	#end
+	#end
 	private var mouseEventInfo = new MouseEventInfo();
 	private var renderEventInfo = new RenderEventInfo(RENDER);
 	private var sensorEventInfo = new SensorEventInfo();
@@ -97,6 +128,11 @@ class NativeApplication
 	private var modalException:Dynamic;
 	private var modalExceptionPending = false;
 	#end
+
+	// What a listener threw where native code drops exceptions, as while a menu opens or a drag goes over a
+	// window. It is thrown again from the frame loop, so that it reaches the application's handler.
+	private static var deferredException:Dynamic;
+	private static var deferredExceptionPending = false;
 
 	public var handle:Dynamic;
 
@@ -161,12 +197,14 @@ class NativeApplication
 		#if lime_cffi
 		NativeCFFI.lime_application_event_manager_register(handleApplicationEvent, applicationEventInfo);
 		NativeCFFI.lime_clipboard_event_manager_register(handleClipboardEvent, clipboardEventInfo);
+		NativeCFFI.lime_drag_event_manager_register(handleDragEvent, dragEventInfo);
 		NativeCFFI.lime_drop_event_manager_register(handleDropEvent, dropEventInfo);
 		NativeCFFI.lime_gamepad_event_manager_register(handleGamepadEvent, gamepadEventInfo);
 		NativeCFFI.lime_joystick_event_manager_register(handleJoystickEvent, joystickEventInfo);
 		NativeCFFI.lime_key_event_manager_register(handleKeyEvent, keyEventInfo);
 		NativeCFFI.lime_local_socket_event_manager_register(handleLocalSocketEvent, localSocketEventInfo);
 		NativeCFFI.lime_menu_event_manager_register(handleMenuEvent, menuEventInfo);
+		NativeMenu.init();
 		NativeCFFI.lime_mouse_event_manager_register(handleMouseEvent, mouseEventInfo);
 		NativeCFFI.lime_render_event_manager_register(handleRenderEvent, renderEventInfo);
 
@@ -242,6 +280,64 @@ class NativeApplication
 		#if (!macro && lime_cffi)
 		NativeCFFI.lime_application_set_main_loop(handle, __convertFrameProfile(profile), frameRate, __convertTimePrecision(options.timePrecision),
 			__convertBusyWaitMode(options.busyWait), __convertUncapMode(options.uncapMode));
+		var backgroundFrameRate:Null<Float> = Reflect.hasField(options, "backgroundFrameRate") ? options.backgroundFrameRate : null;
+		NativeCFFI.lime_application_set_background_frame_rate(handle, backgroundFrameRate != null ? backgroundFrameRate : 30);
+		var idleFrameRate:Null<Float> = Reflect.hasField(options, "idleFrameRate") ? options.idleFrameRate : null;
+		NativeCFFI.lime_application_set_idle_frame_rate(handle, idleFrameRate != null ? idleFrameRate : 0);
+		__idleFrameRate = (idleFrameRate != null && idleFrameRate > 0);
+		if (__idleFrameRate) __watchMainThreadEvents();
+		#end
+	}
+
+	// The main thread's events are run with the timers. One that another thread adds would
+	// wait for the next of those, which an idle frame rate may have put a long way off, so
+	// a thread waits on the event loop for as long as the application runs, and asks for the
+	// timers to run when something is added. The loop's lock is released once for each event
+	// added, and events.progress() takes what releases there are itself before it collects
+	// the events, so one this thread doesn't get to see is one the main thread is collecting.
+	@:noCompletion private function __watchMainThreadEvents():Void
+	{
+		#if (haxe_ver >= 4.2)
+		#if target.threaded
+		if (__eventWatcher != null) return;
+
+		var events = sys.thread.Thread.current().events;
+
+		__eventWatcher = sys.thread.Thread.create(function()
+		{
+			while (true)
+			{
+				if (events.wait() && __idleFrameRate) __requestTimer(0);
+			}
+		});
+		#end
+		#end
+	}
+
+	public function requestFrame():Void
+	{
+		#if (!macro && lime_cffi)
+		// From any thread: it sets a flag, and wakes the loop if it waits
+		if (handle != null) NativeCFFI.lime_application_request_frame(handle);
+		#end
+	}
+
+	// What waits to be handed over on the main thread is handed over with the timers, which
+	// run between frames where frames come at an idle rate, and in the next update elsewhere.
+	// From any thread.
+	public function requestDelivery():Void
+	{
+		__requestTimer(0);
+	}
+
+	// Asks for the timers to be run in the milliseconds given. They run from the application's
+	// updates, and with an idle frame rate the next update may be a long way off, so the loop
+	// runs them on their own when this time comes first. It keeps the earliest time asked for
+	// until they run, and they ask again then for the one after.
+	@:noCompletion private function __requestTimer(milliseconds:Float):Void
+	{
+		#if (!macro && lime_cffi)
+		if (handle != null) NativeCFFI.lime_application_request_timer(handle, milliseconds);
 		#end
 	}
 
@@ -252,7 +348,7 @@ class NativeApplication
 
 		if (menu != null)
 		{
-			var items = [];
+			var items = NativeMenu.newItems(NativeMenu.SOURCE_APPLICATION, 0, menu);
 			var data = NativeMenu.encode(menu, items);
 			menuItems = NativeCFFI.lime_application_set_menu(handle, data) ? items : null;
 		}
@@ -261,6 +357,8 @@ class NativeApplication
 			NativeCFFI.lime_application_set_menu(handle, null);
 			menuItems = null;
 		}
+
+		NativeMenu.setInstalled(NativeMenu.SOURCE_APPLICATION, 0, menuItems != null ? menu : null, menuItems);
 		#end
 	}
 
@@ -297,22 +395,75 @@ class NativeApplication
 	}
 	#end
 
+	private static function deferException(exception:Dynamic):Void
+	{
+		// The first one thrown explains the rest
+		if (deferredExceptionPending) return;
+
+		deferredException = exception;
+		deferredExceptionPending = true;
+	}
+
+	private static function throwDeferredException():Void
+	{
+		if (!deferredExceptionPending) return;
+
+		var exception = deferredException;
+		deferredException = null;
+		deferredExceptionPending = false;
+		throw exception;
+	}
+
 	private function handleApplicationEvent():Void
 	{
 		switch (applicationEventInfo.type)
 		{
 			case UPDATE:
+				throwDeferredException();
 				updateTimer();
 
 				// WebSockets are read and written once a frame, once there are any
 				if (__updateWebSockets != null) __updateWebSockets();
 				if (__updateWebViews != null) __updateWebViews();
 
+				#if (!macro && lime_cffi)
+				parent.frameDeltaTime = NativeCFFI.lime_application_get_frame_delta_time(handle);
+				#end
 				parent.onUpdate.dispatch(applicationEventInfo.deltaTime);
+			case TIMER:
+				// What is due between two updates, where frames come at an idle rate: timers,
+				// the main thread's events, what is polled for, and what threads handed over
+				throwDeferredException();
+				updateTimer();
+				if (__updateWebSockets != null) __updateWebSockets();
+				if (__updateWebViews != null) __updateWebViews();
+				parent.__onDeliver.dispatch();
 			case IDLE:
 				if (__idleCallback != null) __idleCallback();
+
+				// The loop reads the answer from deltaTime: below zero asks for another idle event
+				// before the frame, and anything else lets it sleep until the frame is due
+				if (__idleAgain)
+				{
+					__idleAgain = false;
+					applicationEventInfo.deltaTime = -1;
+				}
 			default:
 		}
+	}
+
+	// The time SDL took an input, on the clock of System.getTimer(). SDL's clock is
+	// that clock already, but -Dsimulate_uptime moves getTimer() on, so the input
+	// times move with it, wrapping as getTimer() does
+	private static inline function __inputTime(timestamp:Int):Int
+	{
+		#if (simulate_uptime && !macro)
+		var time = (timestamp < 0 ? timestamp + 4294967296.0 : timestamp) + Std.parseFloat(haxe.macro.Compiler.getDefine("simulate_uptime"));
+		time = time % 4294967296.0;
+		return Std.int(time < 2147483648.0 ? time : time - 4294967296.0);
+		#else
+		return timestamp;
+		#end
 	}
 
 	private function __setIdleCallback(callback:Void->Void):Void
@@ -327,8 +478,13 @@ class NativeApplication
 	#if (cpp && libhxcpp && HXCPP_GC_INCREMENTAL && !no_idle_gc)
 	private function __stepCollector():Void
 	{
-		// With no cycle to advance, a step would start one
-		if (hxcpp.gc.Incremental.isActive()) hxcpp.gc.Incremental.step();
+		// With no cycle to advance, a step would start one. One that is under way is advanced
+		// for as long as there is time before the frame.
+		if (hxcpp.gc.Incremental.isActive())
+		{
+			hxcpp.gc.Incremental.step();
+			__idleAgain = hxcpp.gc.Incremental.isActive();
+		}
 	}
 	#end
 
@@ -392,11 +548,128 @@ class NativeApplication
 		};
 	}
 
+	// Dispatched while the system waits for the action a drop would take, which is read back from dragEventInfo
+	private function handleDragEvent():Void
+	{
+		// The system's drag and drop calls this, and native code there drops what is thrown
+		try
+		{
+			dispatchDragEvent();
+		}
+		catch (exception:Dynamic)
+		{
+			deferException(exception);
+		}
+	}
+
+	private function dispatchDragEvent():Void
+	{
+		var info = dragEventInfo;
+
+		if (info.type == DRAG_COMPLETE)
+		{
+			// A drag out ended, with the ID it started with
+			var promise = NativeWindow.dragPromises.get(info.windowID);
+
+			if (promise != null)
+			{
+				NativeWindow.dragPromises.remove(info.windowID);
+				promise.complete(info.action);
+			}
+
+			return;
+		}
+
+		var window = parent.__windowByID.get(info.windowID);
+		var allowedActions:DropAction = info.allowedActions;
+		info.action = DropAction.NONE;
+		if (window == null) return;
+
+		switch (info.type)
+		{
+			case DRAG_ENTER:
+				window.dropAction = DropAction.NONE;
+
+				var data = DragData.__fromSystem(allowedActions);
+				window.onDragEnter.dispatch(data, info.x, info.y);
+				data.__active = false;
+
+			case DRAG_OVER:
+				window.onDragOver.dispatch(info.x, info.y);
+
+			case DRAG_LEAVE:
+				window.onDragLeave.dispatch();
+				return;
+
+			case DRAG_DROP:
+				var data = DragData.__fromSystem(allowedActions);
+				window.onDrop.dispatch(data, info.x, info.y);
+
+				if ((window.dropAction : Int) & (allowedActions : Int) != 0)
+				{
+					// The window takes drops in place of SDL, so its file and text drops are dispatched from here
+					var files:Array<String> = data.getData(FILE_LIST);
+					var text:String = files == null || files.length == 0 ? data.getData(TEXT) : null;
+
+					if ((files != null && files.length > 0) || text != null)
+					{
+						window.onDropStart.dispatch();
+
+						if (files != null && files.length > 0)
+						{
+							for (file in files)
+							{
+								window.onDropFile.dispatch(file);
+							}
+						}
+						else
+						{
+							window.onDropText.dispatch(text);
+						}
+
+						window.onDropEnd.dispatch();
+					}
+				}
+
+				data.__active = false;
+
+			default:
+		}
+
+		info.action = (window.dropAction : Int) & (allowedActions : Int);
+	}
+
 	private function handleDropEvent():Void
 	{
-		for (window in parent.windows)
+		var text = CFFI.stringValue(dropEventInfo.file);
+		var window = parent.__windowByID.get(dropEventInfo.windowID);
+
+		if (window != null)
 		{
-			window.onDropFile.dispatch(CFFI.stringValue(dropEventInfo.file));
+			dispatchDropEvent(window, dropEventInfo.type, text);
+		}
+		else
+		{
+			// SDL doesn't always know the window, as for a file dropped on the application's icon
+			for (window in parent.windows)
+			{
+				dispatchDropEvent(window, dropEventInfo.type, text);
+			}
+		}
+	}
+
+	private function dispatchDropEvent(window:Window, type:DropEventType, text:String):Void
+	{
+		switch (type)
+		{
+			case DROP_TEXT:
+				window.onDropText.dispatch(text);
+			case DROP_BEGIN:
+				window.onDropStart.dispatch();
+			case DROP_COMPLETE:
+				window.onDropEnd.dispatch();
+			default:
+				window.onDropFile.dispatch(text);
 		}
 	}
 
@@ -407,14 +680,14 @@ class NativeApplication
 		{
 			case AXIS_MOVE:
 				var gamepad = Gamepad.devices.get(gamepadEventInfo.id);
-				if (gamepad != null) @:privateAccess gamepad.onAxisMove.__dispatchWithTimestamp(gamepadEventInfo.timestamp, gamepadEventInfo.axis,
+				if (gamepad != null) @:privateAccess gamepad.onAxisMove.__dispatchWithTimestamp(__inputTime(gamepadEventInfo.timestamp), gamepadEventInfo.axis,
 					gamepadEventInfo.axisValue);
 			case BUTTON_DOWN:
 				var gamepad = Gamepad.devices.get(gamepadEventInfo.id);
-				if (gamepad != null) @:privateAccess gamepad.onButtonDown.__dispatchWithTimestamp(gamepadEventInfo.timestamp, gamepadEventInfo.button);
+				if (gamepad != null) @:privateAccess gamepad.onButtonDown.__dispatchWithTimestamp(__inputTime(gamepadEventInfo.timestamp), gamepadEventInfo.button);
 			case BUTTON_UP:
 				var gamepad = Gamepad.devices.get(gamepadEventInfo.id);
-				if (gamepad != null) @:privateAccess gamepad.onButtonUp.__dispatchWithTimestamp(gamepadEventInfo.timestamp, gamepadEventInfo.button);
+				if (gamepad != null) @:privateAccess gamepad.onButtonUp.__dispatchWithTimestamp(__inputTime(gamepadEventInfo.timestamp), gamepadEventInfo.button);
 			case CONNECT:
 				Gamepad.__connect(gamepadEventInfo.id);
 
@@ -424,7 +697,7 @@ class NativeApplication
 			case SENSOR_UPDATE:
 				// The sensor comes in axis, and its readings in x, y and z
 				var gamepad = Gamepad.devices.get(gamepadEventInfo.id);
-				if (gamepad != null) @:privateAccess gamepad.onSensorUpdate.__dispatchWithTimestamp(gamepadEventInfo.timestamp, gamepadEventInfo.axis,
+				if (gamepad != null) @:privateAccess gamepad.onSensorUpdate.__dispatchWithTimestamp(__inputTime(gamepadEventInfo.timestamp), gamepadEventInfo.axis,
 					gamepadEventInfo.x, gamepadEventInfo.y, gamepadEventInfo.z);
 
 			case TOUCHPAD_DOWN, TOUCHPAD_MOVE, TOUCHPAD_UP:
@@ -433,7 +706,7 @@ class NativeApplication
 				if (gamepad != null)
 				{
 					var event = gamepadEventInfo.type == TOUCHPAD_DOWN ? gamepad.onTouchpadDown : (gamepadEventInfo.type == TOUCHPAD_MOVE ? gamepad.onTouchpadMove : gamepad.onTouchpadUp);
-					@:privateAccess event.__dispatchWithTimestamp(gamepadEventInfo.timestamp, gamepadEventInfo.button, gamepadEventInfo.x, gamepadEventInfo.y);
+					@:privateAccess event.__dispatchWithTimestamp(__inputTime(gamepadEventInfo.timestamp), gamepadEventInfo.button, gamepadEventInfo.x, gamepadEventInfo.y);
 				}
 		}
 	}
@@ -478,9 +751,9 @@ class NativeApplication
 				case KEY_DOWN:
 					// Key equivalents of the menu bar take priority, like native accelerators
 					if (window.__backend.handleMenuKeyEquivalent(keyCode, modifier)) return;
-					@:privateAccess window.onKeyDown.__dispatchWithTimestamp(keyEventInfo.timestamp, keyCode, modifier);
+					@:privateAccess window.onKeyDown.__dispatchWithTimestamp(__inputTime(keyEventInfo.timestamp), keyCode, modifier);
 				case KEY_UP:
-					@:privateAccess window.onKeyUp.__dispatchWithTimestamp(keyEventInfo.timestamp, keyCode, modifier);
+					@:privateAccess window.onKeyUp.__dispatchWithTimestamp(__inputTime(keyEventInfo.timestamp), keyCode, modifier);
 			}
 
 			#if (windows || linux)
@@ -572,6 +845,18 @@ class NativeApplication
 			case MENU_DOCK_SELECT:
 				NativeDockIcon.handleMenuSelect(menuEventInfo.id);
 
+			case MENU_CLOSE_WINDOW:
+				NativeMenu.handleClose(NativeMenu.SOURCE_WINDOW, menuEventInfo.windowID, menuEventInfo.id);
+
+			case MENU_CLOSE_TRAY_ICON:
+				NativeMenu.handleClose(NativeMenu.SOURCE_TRAY_ICON, menuEventInfo.windowID, menuEventInfo.id);
+
+			case MENU_CLOSE_APPLICATION:
+				NativeMenu.handleClose(NativeMenu.SOURCE_APPLICATION, menuEventInfo.windowID, menuEventInfo.id);
+
+			case MENU_CLOSE_DOCK:
+				NativeMenu.handleClose(NativeMenu.SOURCE_DOCK, menuEventInfo.windowID, menuEventInfo.id);
+
 			case MENU_SELECT:
 				if (menuEventInfo.windowID == 0)
 				{
@@ -598,22 +883,23 @@ class NativeApplication
 				case MOUSE_DOWN:
 					window.clickCount = mouseEventInfo.clickCount;
 
-					window.onMouseDown.dispatch(mouseEventInfo.x, mouseEventInfo.y, mouseEventInfo.button);
+					@:privateAccess window.onMouseDown.__dispatchWithTimestamp(__inputTime(mouseEventInfo.timestamp), mouseEventInfo.x, mouseEventInfo.y, mouseEventInfo.button);
 					window.clickCount = 0;
 				case MOUSE_UP:
 					window.clickCount = mouseEventInfo.clickCount;
-					window.onMouseUp.dispatch(mouseEventInfo.x, mouseEventInfo.y, mouseEventInfo.button);
+					@:privateAccess window.onMouseUp.__dispatchWithTimestamp(__inputTime(mouseEventInfo.timestamp), mouseEventInfo.x, mouseEventInfo.y, mouseEventInfo.button);
 
 					window.clickCount = 0;
 				case MOUSE_MOVE:
-					window.onMouseMove.dispatch(mouseEventInfo.x, mouseEventInfo.y);
+					@:privateAccess window.onMouseMove.__dispatchWithTimestamp(__inputTime(mouseEventInfo.timestamp), mouseEventInfo.x, mouseEventInfo.y);
 
-					window.onMouseMoveRelative.dispatch(mouseEventInfo.movementX, mouseEventInfo.movementY);
+					@:privateAccess window.onMouseMoveRelative.__dispatchWithTimestamp(__inputTime(mouseEventInfo.timestamp), mouseEventInfo.movementX, mouseEventInfo.movementY);
 				case MOUSE_WHEEL:
 					// The fractions of a step come in movementX and movementY
-					if (window.preciseMouseWheel) window.onMouseWheel.dispatch(mouseEventInfo.movementX, mouseEventInfo.movementY, UNKNOWN);
+					if (window.preciseMouseWheel) @:privateAccess window.onMouseWheel.__dispatchWithTimestamp(__inputTime(mouseEventInfo.timestamp), mouseEventInfo.movementX,
+						mouseEventInfo.movementY, UNKNOWN);
 					else
-						window.onMouseWheel.dispatch(mouseEventInfo.x, mouseEventInfo.y, UNKNOWN);
+						@:privateAccess window.onMouseWheel.__dispatchWithTimestamp(__inputTime(mouseEventInfo.timestamp), mouseEventInfo.x, mouseEventInfo.y, UNKNOWN);
 				default:
 			}
 		}
@@ -663,6 +949,13 @@ class NativeApplication
 					if (window.context != null)
 					{
 						NativeWindow.rendering = window;
+
+						if (window.__backend.__exposeFrames > 0)
+						{
+							window.__backend.__exposeFrames--;
+							window.onExpose.dispatch();
+						}
+
 						window.__backend.render();
 						window.onRender.dispatch(window.context);
 
@@ -763,7 +1056,7 @@ class NativeApplication
 				}
 				currentTouches.set(touch.id, touch);
 
-				Touch.onStart.dispatch(touch);
+				@:privateAccess Touch.onStart.__dispatchWithTimestamp(__inputTime(touchEventInfo.timestamp), touch);
 			case TOUCH_END:
 				var touch = currentTouches.get(touchEventInfo.id);
 
@@ -776,7 +1069,7 @@ class NativeApplication
 					touch.dy = touchEventInfo.dy;
 					touch.pressure = touchEventInfo.pressure;
 
-					Touch.onEnd.dispatch(touch);
+					@:privateAccess Touch.onEnd.__dispatchWithTimestamp(__inputTime(touchEventInfo.timestamp), touch);
 					currentTouches.remove(touchEventInfo.id);
 					unusedTouchesPool.add(touch);
 				}
@@ -791,7 +1084,7 @@ class NativeApplication
 
 					touch.dy = touchEventInfo.dy;
 					touch.pressure = touchEventInfo.pressure;
-					Touch.onMove.dispatch(touch);
+					@:privateAccess Touch.onMove.__dispatchWithTimestamp(__inputTime(touchEventInfo.timestamp), touch);
 				}
 			default:
 		}
@@ -806,11 +1099,17 @@ class NativeApplication
 			switch (trayIconEventInfo.type)
 			{
 				case TRAY_ICON_CLICK:
-					trayIcon.handleClick();
+					trayIcon.handleClick(trayIconEventInfo.x, trayIconEventInfo.y);
 				case TRAY_ICON_MENU_SELECT:
 					trayIcon.handleMenuSelect(trayIconEventInfo.itemID);
 				case TRAY_ICON_RIGHT_CLICK:
-					trayIcon.handleRightClick();
+					trayIcon.handleRightClick(trayIconEventInfo.x, trayIconEventInfo.y);
+				case TRAY_ICON_MOUSE_DOWN:
+					trayIcon.handleMouseDown(trayIconEventInfo.x, trayIconEventInfo.y, trayIconEventInfo.itemID);
+				case TRAY_ICON_MOUSE_UP:
+					trayIcon.handleMouseUp(trayIconEventInfo.x, trayIconEventInfo.y, trayIconEventInfo.itemID);
+				case TRAY_ICON_DOUBLE_CLICK:
+					trayIcon.handleDoubleClick(trayIconEventInfo.x, trayIconEventInfo.y, trayIconEventInfo.itemID);
 			}
 		}
 	}
@@ -847,14 +1146,14 @@ class NativeApplication
 
 				case WINDOW_MAXIMIZE:
 					window.__maximized = true;
-					window.__fullscreen = false;
+					window.__fullscreen = window.__backend.getFullscreen();
 					window.__minimized = false;
 					window.onMaximize.dispatch();
 
 				case WINDOW_MINIMIZE:
 					window.__minimized = true;
 					window.__maximized = false;
-					window.__fullscreen = false;
+					window.__fullscreen = window.__backend.getFullscreen();
 					window.onMinimize.dispatch();
 
 				case WINDOW_MOVE:
@@ -879,7 +1178,9 @@ class NativeApplication
 					window.onResize.dispatch(windowEventInfo.width, windowEventInfo.height);
 
 				case WINDOW_RESTORE:
-					window.__fullscreen = false;
+					if (window.__fullscreen) window.__backend.__exposeFrames = 2;
+					window.__fullscreen = window.__backend.getFullscreen();
+					window.__maximized = false;
 					window.__minimized = false;
 					window.onRestore.dispatch();
 
@@ -894,6 +1195,10 @@ class NativeApplication
 	private function updateTimer():Void
 	{
 		#if (lime_cffi && !macro)
+		// The milliseconds until this should next run. The loop is asked to come back then,
+		// if that is before an update, as it may be with an idle frame rate.
+		var next = Math.POSITIVE_INFINITY;
+
 		if (Timer.sRunningTimers.length > 0)
 		{
 			var currentTime = System.__getTimer();
@@ -922,10 +1227,31 @@ class NativeApplication
 					return val.mRunning;
 				});
 			}
+
+			currentTime = System.__getTimer();
+
+			for (timer in Timer.sRunningTimers)
+			{
+				if (timer.mRunning && timer.mFireAt - currentTime < next) next = timer.mFireAt - currentTime;
+			}
 		}
 		#if (haxe_ver >= 4.2)
 		#if target.threaded
-		sys.thread.Thread.current().events.progress();
+		switch (sys.thread.Thread.current().events.progress())
+		{
+			case Now:
+				next = 0;
+			case At(time):
+				var wait = (time - Sys.time()) * 1000;
+				if (wait < next) next = wait;
+			case AnyTime(time):
+				if (time != null)
+				{
+					var wait = (time - Sys.time()) * 1000;
+					if (wait < next) next = wait;
+				}
+			case Never:
+		}
 		#else
 		// Duplicate code required because Haxe 3 can't handle
 		// #if (haxe_ver >= 4.2 && target.threaded)
@@ -934,6 +1260,9 @@ class NativeApplication
 		#else
 		@:privateAccess haxe.EntryPoint.processEvents();
 		#end
+
+		if (__webSocketsActive != null && __webSocketsActive()) next = 0;
+		if (next != Math.POSITIVE_INFINITY) __requestTimer(next > 0 ? next : 0);
 		#end
 	}
 }
@@ -960,6 +1289,7 @@ class NativeApplication
 	var UPDATE = 0;
 	var EXIT = 1;
 	var IDLE = 2;
+	var TIMER = 3;
 }
 
 @:keep /*private*/ class ClipboardEventInfo
@@ -982,26 +1312,66 @@ class NativeApplication
 	var UPDATE = 0;
 }
 
+@:keep /*private*/ class DragEventInfo
+{
+	// In the order of lime::DragEvent, for HashLink
+	public var action:Int;
+	public var allowedActions:Int;
+	public var type:DragEventType;
+	public var windowID:Int;
+	public var x:Float;
+	public var y:Float;
+
+	public function new(type:DragEventType = null, windowID:Int = 0, x:Float = 0, y:Float = 0, allowedActions:Int = 0, action:Int = 0)
+	{
+		this.type = type;
+		this.windowID = windowID;
+		this.x = x;
+		this.y = y;
+		this.allowedActions = allowedActions;
+		this.action = action;
+	}
+
+	public function clone():DragEventInfo
+	{
+		return new DragEventInfo(type, windowID, x, y, allowedActions, action);
+	}
+}
+
+#if (haxe_ver >= 4.0) private enum #else @:enum private #end abstract DragEventType(Int)
+{
+	var DRAG_ENTER = 1;
+	var DRAG_OVER = 2;
+	var DRAG_LEAVE = 3;
+	var DRAG_DROP = 4;
+	var DRAG_COMPLETE = 5;
+}
+
 @:keep /*private*/ class DropEventInfo
 {
 	public var file:#if hl hl.Bytes #else String #end;
 	public var type:DropEventType;
+	public var windowID:Int;
 
-	public function new(type:DropEventType = null, file = null)
+	public function new(type:DropEventType = null, file = null, windowID:Int = 0)
 	{
 		this.type = type;
 		this.file = file;
+		this.windowID = windowID;
 	}
 
 	public function clone():DropEventInfo
 	{
-		return new DropEventInfo(type, file);
+		return new DropEventInfo(type, file, windowID);
 	}
 }
 
 #if (haxe_ver >= 4.0) private enum #else @:enum private #end abstract DropEventType(Int)
 {
 	var DROP_FILE = 0;
+	var DROP_TEXT = 1;
+	var DROP_BEGIN = 2;
+	var DROP_COMPLETE = 3;
 }
 
 @:keep /*private*/ class GamepadEventInfo
@@ -1167,6 +1537,10 @@ class NativeApplication
 {
 	var MENU_SELECT = 0;
 	var MENU_DOCK_SELECT = 1;
+	var MENU_CLOSE_WINDOW = 2;
+	var MENU_CLOSE_TRAY_ICON = 3;
+	var MENU_CLOSE_APPLICATION = 4;
+	var MENU_CLOSE_DOCK = 5;
 }
 
 @:keep /*private*/ class MouseEventInfo
@@ -1179,12 +1553,13 @@ class NativeApplication
 	public var x:Float;
 	public var y:Float;
 	public var clickCount:Int;
+	public var timestamp:Int;
 
 	public function new(type:MouseEventType = null, windowID:Int = 0, x:Float = 0, y:Float = 0, button:Int = 0, movementX:Float = 0, movementY:Float = 0,
-			clickCount:Int = 0)
+			clickCount:Int = 0, timestamp:Int = 0)
 	{
 		this.type = type;
-		this.windowID = 0;
+		this.windowID = windowID;
 
 		this.x = x;
 		this.y = y;
@@ -1192,11 +1567,12 @@ class NativeApplication
 		this.movementX = movementX;
 		this.movementY = movementY;
 		this.clickCount = clickCount;
+		this.timestamp = timestamp;
 	}
 
 	public function clone():MouseEventInfo
 	{
-		return new MouseEventInfo(type, windowID, x, y, button, movementX, movementY, clickCount);
+		return new MouseEventInfo(type, windowID, x, y, button, movementX, movementY, clickCount, timestamp);
 	}
 }
 
@@ -1299,8 +1675,10 @@ class NativeApplication
 	public var type:TouchEventType;
 	public var x:Float;
 	public var y:Float;
+	public var timestamp:Int;
 
-	public function new(type:TouchEventType = null, x:Float = 0, y:Float = 0, id:Int = 0, dx:Float = 0, dy:Float = 0, pressure:Float = 0, device:Int = 0)
+	public function new(type:TouchEventType = null, x:Float = 0, y:Float = 0, id:Int = 0, dx:Float = 0, dy:Float = 0, pressure:Float = 0, device:Int = 0,
+			timestamp:Int = 0)
 	{
 		this.type = type;
 		this.x = x;
@@ -1311,11 +1689,12 @@ class NativeApplication
 		this.dy = dy;
 		this.pressure = pressure;
 		this.device = device;
+		this.timestamp = timestamp;
 	}
 
 	public function clone():TouchEventInfo
 	{
-		return new TouchEventInfo(type, x, y, id, dx, dy, pressure, device);
+		return new TouchEventInfo(type, x, y, id, dx, dy, pressure, device, timestamp);
 	}
 }
 
@@ -1331,17 +1710,21 @@ class NativeApplication
 	public var id:Int;
 	public var itemID:Int;
 	public var type:TrayIconEventType;
+	public var x:Int;
+	public var y:Int;
 
-	public function new(type:TrayIconEventType = null, id:Int = 0, itemID:Int = 0)
+	public function new(type:TrayIconEventType = null, id:Int = 0, itemID:Int = 0, x:Int = 0, y:Int = 0)
 	{
 		this.type = type;
 		this.id = id;
 		this.itemID = itemID;
+		this.x = x;
+		this.y = y;
 	}
 
 	public function clone():TrayIconEventInfo
 	{
-		return new TrayIconEventInfo(type, id, itemID);
+		return new TrayIconEventInfo(type, id, itemID, x, y);
 	}
 }
 
@@ -1350,6 +1733,9 @@ class NativeApplication
 	var TRAY_ICON_CLICK = 0;
 	var TRAY_ICON_MENU_SELECT = 1;
 	var TRAY_ICON_RIGHT_CLICK = 2;
+	var TRAY_ICON_MOUSE_DOWN = 3;
+	var TRAY_ICON_MOUSE_UP = 4;
+	var TRAY_ICON_DOUBLE_CLICK = 5;
 }
 
 @:keep /*private*/ class WindowEventInfo

@@ -15,18 +15,6 @@ import lime.utils.Bytes;
 import sys.io.File;
 import sys.io.FileOutput;
 import sys.FileSystem;
-import sys.thread.Lock;
-import sys.thread.Mutex;
-import sys.thread.Thread;
-
-private typedef LibraryHandlerJob = {
-	var handlerProject:HXProject;
-	var temporaryFile:String;
-	var outputFile:String;
-	var args:Array<String>;
-	var types:Array<String>;
-	var error:Dynamic;
-}
 
 class AssetHelper
 {
@@ -49,14 +37,6 @@ class AssetHelper
 			"ttf" => FONT,
 			"wav" => SOUND,
 			"wave" => SOUND,
-			"flac" => SOUND,
-			"mid" => SOUND,
-			"midi" => SOUND,
-			"ogg" => SOUND,
-			"spx" => SOUND,
-			"au" => SOUND,
-			"aiff" => SOUND,
-			"oga" => SOUND,
 			"mp3" => MUSIC,
 			"mp2" => MUSIC,
 			"exe" => BINARY,
@@ -169,10 +149,28 @@ class AssetHelper
 		}
 	}
 
+	// The bytes copyAsset() writes for an asset given as data: base64 decoded, bytes as they are, or anything else as text
+	private static function getDataBytes(asset:Asset):Bytes
+	{
+		if (asset.encoding == AssetEncoding.BASE64)
+		{
+			return Base64.decode(asset.data);
+		}
+		else if ((asset.data is HaxeBytes))
+		{
+			return asset.data;
+		}
+		else
+		{
+			return Bytes.ofString(Std.string(asset.data));
+		}
+	}
+
 	public static function createManifest(project:HXProject, library:String = null, targetPath:String = null):AssetManifest
 	{
 		var manifest = new AssetManifest();
 		var pathGroups = new Map<String, Array<String>>();
+		var versionGroups = new Map<String, Array<String>>();
 
 		var libraries = new Map<String, Library>();
 		if (library == null) library = DEFAULT_LIBRARY_NAME;
@@ -186,7 +184,7 @@ class AssetHelper
 
 		for (asset in project.assets)
 		{
-			assetData = getAssetData(project, pathGroups, libraries, library, asset);
+			assetData = getAssetData(project, pathGroups, versionGroups, libraries, library, asset);
 
 			if (assetData != null)
 			{
@@ -202,6 +200,24 @@ class AssetHelper
 		}
 
 		return manifest;
+	}
+
+	/**
+		The first 10 hex digits of the MD5 of an asset's file, or null where it has none,
+		so a browser loads it again once its content changes.
+	**/
+	private static function contentVersion(asset:Asset):String
+	{
+		try
+		{
+			if (asset.sourcePath != null && asset.sourcePath != "" && FileSystem.exists(asset.sourcePath) && !FileSystem.isDirectory(asset.sourcePath))
+			{
+				return haxe.crypto.Md5.make(File.getBytes(asset.sourcePath)).toHex().substr(0, 10);
+			}
+		}
+		catch (e:Dynamic) {}
+
+		return null;
 	}
 
 	public static function createManifests(project:HXProject, targetDirectory:String = null):Array<AssetManifest>
@@ -258,8 +274,8 @@ class AssetHelper
 		return manifests;
 	}
 
-	private static function getAssetData(project:HXProject, pathGroups:Map<String, Array<String>>, libraries:Map<String, Library>, library:String,
-			asset:Asset):Dynamic
+	private static function getAssetData(project:HXProject, pathGroups:Map<String, Array<String>>, versionGroups:Map<String, Array<String>>,
+			libraries:Map<String, Library>, library:String, asset:Asset):Dynamic
 	{
 		if ((asset.library != null && asset.library != library) || asset.type == TEMPLATE) return null;
 		if (asset.library == null && library != DEFAULT_LIBRARY_NAME) return null;
@@ -305,6 +321,10 @@ class AssetHelper
 			{
 				assetData.path = asset.resourceName;
 
+				// The URL changes with the asset's content, rather than with every build
+				var version = contentVersion(asset);
+				if (version != null) assetData.version = version;
+
 				if (asset.embed != false || (asset.library != null && libraries.exists(asset.library) && libraries[asset.library].preload))
 				{
 					assetData.preload = true;
@@ -317,15 +337,19 @@ class AssetHelper
 					if (!pathGroups.exists(soundName))
 					{
 						pathGroups.set(soundName, [assetData.path]);
+						versionGroups.set(soundName, [version]);
 					}
 					else
 					{
 						pathGroups[soundName].push(assetData.path);
+						versionGroups[soundName].push(version);
 						Reflect.deleteField(assetData, "preload");
 					}
 
 					Reflect.deleteField(assetData, "path");
+					Reflect.deleteField(assetData, "version");
 					assetData.pathGroup = pathGroups[soundName];
+					if (version != null) assetData.versionGroup = versionGroups[soundName];
 				}
 			}
 		}
@@ -351,12 +375,12 @@ class AssetHelper
 		return assetData;
 	}
 
-	private static function getPackedAssetData(project:HXProject, output:FileOutput, pathGroups:Map<String, Array<String>>, libraries:Map<String, Library>,
-			library:Library, asset:Asset):Dynamic
+	private static function getPackedAssetData(project:HXProject, output:FileOutput, pathGroups:Map<String, Array<String>>,
+			versionGroups:Map<String, Array<String>>, libraries:Map<String, Library>, library:Library, asset:Asset):Dynamic
 	{
 		if (project.target == HTML5 && (asset.type == MUSIC || asset.type == SOUND || asset.type == FONT))
 		{
-			return getAssetData(project, pathGroups, libraries, library.name, asset);
+			return getAssetData(project, pathGroups, versionGroups, libraries, library.name, asset);
 		}
 
 		if (asset.type == TEMPLATE) return null;
@@ -389,7 +413,7 @@ class AssetHelper
 					case "deflate", "zip":
 						if (asset.data != null)
 						{
-							var bytes:Bytes = asset.data;
+							var bytes = getDataBytes(asset);
 							bytes = bytes.compress(DEFLATE);
 							output.writeBytes(bytes, 0, bytes.length);
 						}
@@ -403,9 +427,9 @@ class AssetHelper
 					case "gzip":
 						if (asset.data != null)
 						{
-							var bytes:Bytes = asset.data;
+							var bytes = getDataBytes(asset);
 							bytes = bytes.compress(GZIP);
-							output.writeBytes(bytes, 0, asset.data.length);
+							output.writeBytes(bytes, 0, bytes.length);
 						}
 						else if (asset.sourcePath != null)
 						{
@@ -417,7 +441,8 @@ class AssetHelper
 					default:
 						if (asset.data != null)
 						{
-							output.writeBytes(asset.data, 0, asset.data.length);
+							var bytes = getDataBytes(asset);
+							output.writeBytes(bytes, 0, bytes.length);
 						}
 						else if (asset.sourcePath != null)
 						{
@@ -533,169 +558,73 @@ class AssetHelper
 
 		if (handlers.length > 0)
 		{
-			var baseProject = project.clone();
+			var projectData = Serializer.run(project);
+			var temporaryFile = System.getTemporaryFile();
+
+			File.saveContent(temporaryFile, projectData);
 
 			for (handler in handlers)
 			{
-				var handlerLibraries:Array<Library> = [];
+				var outputFile = System.getTemporaryFile();
+				var args = ["run", handler, "process", temporaryFile, outputFile];
 
-				for (library in baseProject.libraries)
+				if (Log.verbose)
 				{
-					if (library.type != null && baseProject.libraryHandlers.exists(library.type) && baseProject.libraryHandlers.get(library.type) == handler)
-					{
-						handlerLibraries.push(library);
-					}
+					args.push("-verbose");
 				}
 
-				if (handler == "swf")
+				if (targetDirectory != null)
 				{
-					// Fast-check pass: resolve the swf tool path once for all libraries
-					var swfRunNPath:String = null;
+					args.push("--targetDirectory=" + Path.tryFullPath(targetDirectory));
+				}
+
+				try
+				{
+					Haxelib.runCommand("", args, false);
+				}
+				catch (e:Dynamic)
+				{
+					var types:Array<String> = [];
+
+					for (library in project.libraries)
+					{
+						if (library.type != null
+							&& project.libraryHandlers.exists(library.type)
+							&& project.libraryHandlers.get(library.type) == handler)
+						{
+							types.push(library.type);
+						}
+					}
+
+					Log.error("Could not process asset libraries (" + types.join(", ") + ")");
+				}
+
+				if (FileSystem.exists(outputFile))
+				{
 					try
 					{
-						swfRunNPath = Haxelib.getPath(new Haxelib("swf"), true) + "/run.n";
+						var output = File.getContent(outputFile);
+						var data:HXProject = Unserializer.run(output);
+						project.merge(data);
+					}
+					catch (e:Dynamic)
+					{
+						Log.error(e);
+					}
+
+					try
+					{
+						FileSystem.deleteFile(outputFile);
 					}
 					catch (e:Dynamic) {}
-
-					var jobs:Array<LibraryHandlerJob> = [];
-
-					for (library in handlerLibraries)
-					{
-						// If targetDirectory is set and the .zip cache is already up-to-date,
-						// merge results directly in Haxe without spawning a neko process.
-						var cacheHit = false;
-
-						if (targetDirectory != null && library.sourcePath != null && FileSystem.exists(library.sourcePath))
-						{
-							var swfCacheDir = Path.tryFullPath(targetDirectory) + "/obj/libraries";
-							var cacheFile = swfCacheDir + "/" + library.name + ".zip";
-							var classesFile = swfCacheDir + "/" + library.name + ".classes.txt";
-
-							if (FileSystem.exists(cacheFile))
-							{
-								var cacheDate = FileSystem.stat(cacheFile).mtime;
-								var sourceDate = FileSystem.stat(library.sourcePath).mtime;
-
-								var cacheIsNewer = sourceDate.getTime() < cacheDate.getTime();
-
-								if (cacheIsNewer && swfRunNPath != null && FileSystem.exists(swfRunNPath))
-								{
-									var toolDate = FileSystem.stat(swfRunNPath).mtime;
-									cacheIsNewer = toolDate.getTime() < cacheDate.getTime();
-								}
-
-								if (cacheIsNewer)
-								{
-									if (Log.verbose) Log.info("", " - \x1b[1mSWF cache hit (skipping neko):\x1b[0m " + library.name);
-
-									var cacheAsset = new Asset(cacheFile, "lib/" + library.name + ".zip", AssetType.BUNDLE);
-									cacheAsset.library = library.name;
-									cacheAsset.embed = false;
-									project.assets.push(cacheAsset);
-
-									if (library.generate != false && FileSystem.exists(classesFile))
-									{
-										for (line in File.getContent(classesFile).split("\n"))
-										{
-											var className = StringTools.trim(line);
-											if (className != "" && !StringTools.startsWith(className, "#"))
-											{
-												project.haxeflags.push(className);
-											}
-										}
-									}
-
-									// Ensure the generated classes path is added to sources
-									var generatedPath:String;
-									if (project.target == IOS)
-									{
-										generatedPath = Path.combine(targetDirectory, project.app.file + "/haxe/_generated");
-									}
-									else
-									{
-										generatedPath = Path.combine(targetDirectory, "haxe/_generated");
-									}
-
-									var sourceExists = false;
-									for (source in project.sources)
-									{
-										if (source == generatedPath)
-										{
-											sourceExists = true;
-											break;
-										}
-									}
-									if (!sourceExists)
-									{
-										project.sources.push(generatedPath);
-										// Append sources again so generated path is at the end but before overrides?
-										// The original tool prepends it by pushing then concatting project.sources again.
-										// Here we just push it, which should be fine.
-									}
-
-									var hasSwfHaxelib = false;
-									for (haxelib in project.haxelibs)
-									{
-										if (haxelib.name == "swf")
-										{
-											hasSwfHaxelib = true;
-											break;
-										}
-									}
-									if (!hasSwfHaxelib)
-									{
-										project.haxelibs.push(new Haxelib("swf"));
-									}
-
-									var libType = library.type != null ? library.type : Path.extension(library.sourcePath).toLowerCase();
-									if (libType == "animate")
-									{
-										project.haxeflags.push("swf.exporters.animate.AnimateLibrary");
-									}
-									else if (libType == "swflite" || libType == "swf_lite")
-									{
-										project.haxeflags.push("swf.exporters.swflite.SWFLiteLibrary");
-									}
-									else
-									{
-										if (project.target != FLASH && project.target != AIR)
-										{
-											project.haxeflags.push("swf.exporters.animate.AnimateLibrary");
-										}
-										else
-										{
-											project.haxeflags.push("swf.SWFLibrary");
-										}
-									}
-
-									cacheHit = true;
-								}
-							}
-						}
-
-						if (!cacheHit)
-						{
-							var singleLibraryProject = baseProject.clone();
-							singleLibraryProject.libraries = [library.clone()];
-							jobs.push(createLibraryHandlerJob(singleLibraryProject, handler, targetDirectory));
-						}
-					}
-
-					// Each swf process mkdirs this same cache directory. Two of them passing
-					// the exists() check together makes the second createDirectory fail
-					// (std@sys_create_dir), which is common on Windows and happens on Linux too.
-					if (targetDirectory != null && jobs.length > 0)
-					{
-						System.mkdir(Path.tryFullPath(targetDirectory) + "/obj/libraries");
-					}
-
-					runLibraryHandlers(project, jobs, true);
-				}
-				else
-				{
-					runLibraryHandler(project, baseProject, handler, targetDirectory);
 				}
 			}
+
+			try
+			{
+				FileSystem.deleteFile(temporaryFile);
+			}
+			catch (e:Dynamic) {}
 		}
 
 		if (hasPackedLibraries)
@@ -729,7 +658,11 @@ class AssetHelper
 					manifest = createManifest(project, library.name != DEFAULT_LIBRARY_NAME ? library.name : null);
 					embed = false;
 
-					if (manifest.assets.length == 0 || (project.target == HTML5 && library.name == DEFAULT_LIBRARY_NAME))
+					// <library embed="true" /> embeds the manifest, so the library is registered when the
+					// application starts, as the default library is on HTML5, without loading its manifest first
+					if (manifest.assets.length == 0
+						|| library.embed == true
+						|| (project.target == HTML5 && library.name == DEFAULT_LIBRARY_NAME))
 					{
 						embed = true;
 					}
@@ -772,181 +705,6 @@ class AssetHelper
 		}
 	}
 
-	private static function runLibraryHandler(project:HXProject, handlerProject:HXProject, handler:String, targetDirectory:String = null):Void
-	{
-		var job = createLibraryHandlerJob(handlerProject, handler, targetDirectory);
-		runLibraryHandlers(project, [job], false);
-	}
-
-	private static function createLibraryHandlerJob(handlerProject:HXProject, handler:String, targetDirectory:String = null):LibraryHandlerJob
-	{
-		var temporaryFile = System.getTemporaryFile();
-		var outputFile = System.getTemporaryFile();
-
-		File.saveContent(temporaryFile, Serializer.run(handlerProject));
-
-		var args = ["run", handler, "process", temporaryFile, outputFile];
-
-		if (Log.verbose)
-		{
-			args.push("-verbose");
-		}
-
-		if (targetDirectory != null)
-		{
-			args.push("--targetDirectory=" + Path.tryFullPath(targetDirectory));
-		}
-
-		var types:Array<String> = [];
-
-		for (library in handlerProject.libraries)
-		{
-			if (library.type != null && handlerProject.libraryHandlers.exists(library.type) && handlerProject.libraryHandlers.get(library.type) == handler)
-			{
-				types.push(library.type);
-			}
-		}
-
-		return {
-			handlerProject: handlerProject,
-			temporaryFile: temporaryFile,
-			outputFile: outputFile,
-			args: args,
-			types: types,
-			error: null
-		};
-	}
-
-	private static function runLibraryHandlers(project:HXProject, jobs:Array<LibraryHandlerJob>, parallel:Bool):Void
-	{
-		if (jobs.length == 0)
-		{
-			return;
-		}
-
-		if (parallel && jobs.length > 1 && System.processorCores > 1)
-		{
-			var workerCount = jobs.length;
-
-			if (System.processorCores < workerCount)
-			{
-				workerCount = System.processorCores;
-			}
-
-			var nextJob = 0;
-			var remainingWorkers = workerCount;
-			var mutex = new Mutex();
-			var complete = new Lock();
-
-			for (i in 0...workerCount)
-			{
-				Thread.create(function() {
-					while (true)
-					{
-						var job:LibraryHandlerJob = null;
-
-						mutex.acquire();
-
-						if (nextJob < jobs.length)
-						{
-							job = jobs[nextJob];
-							nextJob++;
-						}
-
-						mutex.release();
-
-						if (job == null)
-						{
-							break;
-						}
-
-						runLibraryHandlerJob(job);
-					}
-
-					mutex.acquire();
-					remainingWorkers--;
-					var finished = remainingWorkers == 0;
-					mutex.release();
-
-					if (finished)
-					{
-						complete.release();
-					}
-				});
-			}
-
-			complete.wait();
-		}
-		else
-		{
-			for (job in jobs)
-			{
-				runLibraryHandlerJob(job);
-			}
-		}
-
-		var failedTypes:Array<String> = [];
-		var mergeErrors:Array<Dynamic> = [];
-
-		for (job in jobs)
-		{
-			if (job.error != null)
-			{
-				for (type in job.types)
-				{
-					failedTypes.push(type);
-				}
-			}
-			else if (FileSystem.exists(job.outputFile))
-			{
-				try
-				{
-					var output = File.getContent(job.outputFile);
-					var data:HXProject = Unserializer.run(output);
-					project.merge(data);
-				}
-				catch (e:Dynamic)
-				{
-					mergeErrors.push(e);
-				}
-			}
-
-			try
-			{
-				FileSystem.deleteFile(job.outputFile);
-			}
-			catch (e:Dynamic) {}
-
-			try
-			{
-				FileSystem.deleteFile(job.temporaryFile);
-			}
-			catch (e:Dynamic) {}
-		}
-
-		if (failedTypes.length > 0)
-		{
-			Log.error("Could not process asset libraries (" + failedTypes.join(", ") + ")");
-		}
-
-		if (mergeErrors.length > 0)
-		{
-			Log.error(mergeErrors[0]);
-		}
-	}
-
-	private static function runLibraryHandlerJob(job:LibraryHandlerJob):Void
-	{
-		try
-		{
-			Haxelib.runCommand("", job.args, false);
-		}
-		catch (e:Dynamic)
-		{
-			job.error = e;
-		}
-	}
-
 	public static function processPackedLibraries(project:HXProject, targetDirectory:String = null):Void
 	{
 		var type:String;
@@ -957,6 +715,7 @@ class AssetHelper
 		var embeddedLibrary = false;
 
 		var pathGroups = new Map<String, Array<String>>();
+		var versionGroups = new Map<String, Array<String>>();
 		var libraries = new Map<String, Library>();
 		for (lib in project.libraries)
 		{
@@ -1003,7 +762,7 @@ class AssetHelper
 
 						for (asset in project.assets)
 						{
-							assetData = getPackedAssetData(project, output, pathGroups, libraries, library, asset);
+							assetData = getPackedAssetData(project, output, pathGroups, versionGroups, libraries, library, asset);
 
 							if (assetData != null)
 							{

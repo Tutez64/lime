@@ -87,6 +87,17 @@ class Application extends Module
 	public var frameOptions(get, set):FrameOptions;
 
 	/**
+		The time between this update and the one before it, in milliseconds.
+
+		`onUpdate` gives the same time rounded to whole milliseconds, carrying what
+		it rounds off to the next update. This is the time as the frame loop
+		measured it: at 60 frames a second it stays near 16.67, where `onUpdate`
+		gives 17, 17 and 16 in turn, so movement that is scaled by it is even from
+		one frame to the next. On Flash and AIR it is in whole milliseconds.
+	**/
+	public var frameDeltaTime(default, null):Float = 0;
+
+	/**
 		The current frame pacing profile for this application.
 		On native targets, this controls the shared application
 		main loop strategy. See `FrameProfile` for how it combines with
@@ -95,7 +106,13 @@ class Application extends Module
 	public var frameProfile(get, set):FrameProfile;
 
 	/**
-		Update events are dispatched each frame (usually just before rendering)
+		Update events are dispatched each frame (usually just before rendering),
+		with the milliseconds since the last one. `frameDeltaTime` has that time
+		with its fractions.
+
+		On native targets, every event that reached the application before a frame
+		is dispatched before that frame's update, however long frames or listeners
+		take, so an update always follows the input that came before it.
 	**/
 	public var onUpdate = new Event<Int->Void>();
 
@@ -146,9 +163,13 @@ class Application extends Module
 	@:noCompletion private var __frameOptions:FrameOptions;
 	@:noCompletion private var __frameProfile:FrameProfile;
 	@:noCompletion private var __menu:Menu;
+	// What threads hand to the main thread is handed over in each update. Where frames come at
+	// an idle rate it is handed over between them as well, with no update or render, by this.
+	@:noCompletion private var __onDeliver = new Event<Void->Void>();
 	@:noCompletion private var __preloader:Preloader;
 	@:noCompletion private var __vsyncMode:VSyncMode;
 	@:noCompletion private var __window:Window;
+	@:noCompletion private var __windowCreationError:String;
 	@:noCompletion private var __windowByID:Map<Int, Window>;
 	@:noCompletion private var __windows:Array<Window>;
 
@@ -190,7 +211,9 @@ class Application extends Module
 			{
 				timePrecision: TimePrecision.AUTO,
 				busyWait: BusyWaitMode.AUTO,
-				uncapMode: UncapMode.OFF
+				uncapMode: UncapMode.OFF,
+				backgroundFrameRate: 30,
+				idleFrameRate: 0
 			};
 		__frameProfile = FrameProfile.BALANCED;
 		__windowByID = new Map();
@@ -221,6 +244,7 @@ class Application extends Module
 	/**
 		Creates a new Window and adds it to the Application
 		@param	attributes	A set of parameters to initialize the window
+		@return	The new Window, or null if it could not be created
 	**/
 	public function createWindow(attributes:WindowAttributes):Window
 	{
@@ -538,6 +562,38 @@ class Application extends Module
 	}
 
 	/**
+		Asks for a frame: an update, and a render of each window.
+
+		It is for applications that set `FrameOptions.idleFrameRate` to draw only
+		when something changes. The frame comes once the events being handled have
+		been, and no sooner than the frame rate allows after the last one, so asking
+		on every mouse move still draws no more than `Window.frameRate` frames a
+		second. Asking several times before the frame comes gives one frame. An
+		application that animates asks again from each update, and gets its frames
+		at the frame rate.
+
+		It can be called from any thread, which wakes an application that is
+		waiting, as when work on another thread ends with something to show.
+
+		Without an idle frame rate, frames already come as often as the frame rate
+		allows, and this changes nothing. While every window is minimised or
+		hidden, frames keep to `FrameOptions.backgroundFrameRate`. On HTML5 the
+		frame comes with the browser's next animation frame. Flash and AIR frames
+		follow the stage frame rate, where this does nothing.
+	**/
+	public function requestFrame():Void
+	{
+		if (__backend != null) __backend.requestFrame();
+	}
+
+	// Asks for `__onDeliver`, for something that waits to be handed over on the main thread.
+	// From any thread. It brings no frame: a listener that changes what is drawn asks for one.
+	@:noCompletion private function __requestDelivery():Void
+	{
+		if (__backend != null) __backend.requestDelivery();
+	}
+
+	/**
 		Called when a render event is fired on the primary window
 		@param	context	The render context ready to be rendered
 	**/
@@ -597,6 +653,7 @@ class Application extends Module
 
 	@:noCompletion private function __createWindow(attributes:WindowAttributes):Window
 	{
+		__windowCreationError = null;
 		var window = new Window(this, attributes);
 		if (window.id == -1) return null;
 		__seedFrameConfiguration(attributes);
@@ -842,14 +899,18 @@ class Application extends Module
 			return {
 				timePrecision: TimePrecision.AUTO,
 				busyWait: BusyWaitMode.AUTO,
-				uncapMode: UncapMode.OFF
+				uncapMode: UncapMode.OFF,
+				backgroundFrameRate: 30,
+				idleFrameRate: 0
 			};
 		}
 
 		return {
 			timePrecision: value.timePrecision,
 			busyWait: value.busyWait,
-			uncapMode: value.uncapMode
+			uncapMode: value.uncapMode,
+			backgroundFrameRate: Reflect.hasField(value, "backgroundFrameRate") ? value.backgroundFrameRate : 30,
+			idleFrameRate: Reflect.hasField(value, "idleFrameRate") ? value.idleFrameRate : 0
 		};
 	}
 
@@ -865,6 +926,8 @@ class Application extends Module
 		if (Reflect.hasField(value, "timePrecision")) base.timePrecision = value.timePrecision;
 		if (Reflect.hasField(value, "busyWait")) base.busyWait = value.busyWait;
 		if (Reflect.hasField(value, "uncapMode")) base.uncapMode = value.uncapMode;
+		if (Reflect.hasField(value, "backgroundFrameRate")) base.backgroundFrameRate = value.backgroundFrameRate;
+		if (Reflect.hasField(value, "idleFrameRate")) base.idleFrameRate = value.idleFrameRate;
 
 		return base;
 	}
@@ -958,7 +1021,15 @@ class Application extends Module
 
 	@:noCompletion private function __setFrameRateFromWindow(value:Float):Float
 	{
-		__frameRate = __normalizeFrameRate(value);
+		var frameRate = __normalizeFrameRate(value);
+
+		// Setting the frame rate it has, as applications that set it often do, changes nothing
+		if (frameRate == __frameRate && __frameConfigured)
+		{
+			return __frameRate;
+		}
+
+		__frameRate = frameRate;
 		__applyFrameConfiguration(__frameProfile, __frameOptions, __vsyncMode, true);
 		return __frameRate;
 	}
