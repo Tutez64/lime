@@ -169,6 +169,9 @@ class NativeApplication
 		#end
 		#if (!macro && lime_cffi)
 		if (__allowHighDPI) NativeCFFI.lime_application_allow_high_dpi();
+		#if lime_disable_gamepads
+		NativeCFFI.lime_application_disable_gamepads();
+		#end
 		handle = NativeCFFI.lime_application_create();
 		#if (cpp && libhxcpp && HXCPP_GC_INCREMENTAL && !no_idle_gc)
 		__setIdleCallback(__stepCollector);
